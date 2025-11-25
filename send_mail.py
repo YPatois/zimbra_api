@@ -75,7 +75,7 @@ def send_email(to_email, subject, body_text, attachment_path, auth_token):
         mime_type = 'text/plain'
 
     with open(attachment_path, "rb") as f:
-        file_content_b64 = base64.b64encode(f.read()).decode('utf-8')   # ← BASE64 !
+        file_content_b64 = base64.b64encode(f.read()).decode('utf-8')
 
     m = {
         "e": [
@@ -92,11 +92,14 @@ def send_email(to_email, subject, body_text, attachment_path, auth_token):
                         "content": {"_content": body_text}
                     },
                     {
-                        "ct": "application/octet-stream",
+                        "ct": mime_type,
                         "filename": filename,
-                        "content": {"_content": file_content_b64},   # ← wrapped in _content + base64 string
-                        "s": os.path.getsize(attachment_path),      # optional: size in bytes
-                        "cd": "attachment"                           # optional: forces attachment
+                        "disposition": "attachment",
+                        "encoding": "base64",
+                        "name": filename,
+                        "content": {"_content": file_content_b64},
+                        "s": os.path.getsize(attachment_path),
+                        "cd": "attachment"
                     }
                 ]
             }
@@ -142,6 +145,7 @@ def main():
         subject = row.get('subject', 'Document joint').strip() or 'Document joint'
         body    = "Bonjour,\n\nVeuillez trouver ci-joint le document demandé.\n\nCordialement."
 
+        file=os.path.join('vault', file)
         print(f"[{i}/{len(rows)}] → {email}")
         send_email(email, subject, body, file, auth_token)
         time.sleep(DELAY)
