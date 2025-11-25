@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import re
+import uuid
 import requests
 import json
 import csv
@@ -27,6 +29,10 @@ session.headers.update({
 # Step 1: Authenticate and get auth token
 # --------------------------------------------------
 def zimbra_auth():
+    token=TOKEN
+    session.cookies.set("ZM_AUTH_TOKEN", token)
+    return token
+
     url = f"{ZIMBRA_HOST}/service/soap"
     payload = {
         "Header": {
@@ -43,66 +49,99 @@ def zimbra_auth():
             }
         }
     }
-
-    resp = session.post(url, json=payload, verify=True)  # verify=False if self-signed cert
-    #resp.raise_for_status()
-    data = resp.json()
-    print (data)
-
-    token = data["Body"]["AuthResponse"]["authToken"][0]["_content"]
-    print(f"Authenticated! Token: {token[:30]}...")
+    r = session.post(f"{ZIMBRA_HOST}/service/soap", json=payload)
+    r.raise_for_status()
+    token = r.json()["Body"]["AuthResponse"]["authToken"][0]["_content"]
+    
+    # Set the auth cookie for upload (CRITICAL for multi-node setups)
+    session.cookies.set("ZM_AUTH_TOKEN", token)
+    
+    print(f"Authenticated as {USERNAME} (token set in cookie)")
     return token
 
-# --------------------------------------------------
-# Step 2: Send one email with attachment
-# --------------------------------------------------
-def send_email(to_email, subject, body_text, attachment_path, auth_token):
-    if not os.path.isfile(attachment_path):
-        print(f"  File not found: {attachment_path}")
-        return False
 
-    filename = os.path.basename(attachment_path)
+def upload_attachment(filepath, token):
+    if not os.path.isfile(filepath):
+        print(f"  ❌ File not found: {filepath}")
+        return None
 
-    # Guess correct MIME type (with proper fallback)
-    mime_type, _ = mimetypes.guess_type(attachment_path)
+    filename = os.path.basename(filepath)
+    mime_type, _ = mimetypes.guess_type(filepath)
     if mime_type is None:
-        mime_type = 'application/octet-stream'
+        ext = os.path.splitext(filename)[1].lower()
+        mime_map = {
+            '.pdf': 'application/pdf',
+            '.txt': 'text/plain; charset=utf-8',
+            '.csv': 'text/csv',
+            '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+        mime_type = mime_map.get(ext, 'application/octet-stream')
 
-    # Supported simple mapping (you can extend this)
-    if filename.lower().endswith('.pdf'):
-        mime_type = 'application/pdf'
-    elif filename.lower().endswith('.txt'):
-        mime_type = 'text/plain'
+    # Generate unique client token (requestId)
+    request_id = str(uuid.uuid4()).replace('-', '')[:8]  # Short unique ID
 
-    with open(attachment_path, "rb") as f:
-        file_content_b64 = base64.b64encode(f.read()).decode('utf-8')
+    # Upload URL with fmt=raw for plain-text response (e.g., "200,null,0:abc123")
+    upload_url = f"{ZIMBRA_HOST}/service/upload?fmt=raw"
 
+    # Multipart form data
+    data = {'requestId': request_id}  # Client token
+    files = {'the_attachment': (filename, open(filepath, 'rb'), mime_type)}  # File param name from docs
+
+    # Required headers for Zimbra
+    headers = {
+        'Content-Disposition': f'attachment; filename="{filename}"'
+    }
+
+    r = session.post(upload_url, data=data, files=files, headers=headers)
+    
+    if r.status_code != 200:
+        print(f"  ❌ Upload failed for {filename}: {r.status_code} - {r.text[:200]}")
+        return None
+
+    # Parse response
+    response_text = r.text.strip()
+    print(f"  Raw response: {response_text}")
+
+    # Expected raw format: "200,request_id,AID" or "200,null,AID"
+    parts = [p.strip() for p in response_text.split(',')]
+    if len(parts) >= 3 and parts[0] == '200':
+        aid = parts[-1]  # Last part is AID (e.g., "0:abc123def456")
+        print(f"  ✅ Uploaded {filename} ({mime_type}) → AID: {aid}")
+        return aid.strip("'")
+
+    # Fallback: If not raw/simple, parse HTML/JS (your case)
+    print(f"  Parsing HTML fallback...")
+    match = re.search(r"_uploadManager\.loaded\((\d+),'([^']*)',\[(\{.*?\})\]\)", response_text, re.DOTALL)
+    if match:
+        status, client_token, json_str = match.groups()
+        if status == '200':
+            # Parse the JSON array for aid
+            uploads = json.loads('[' + json_str + ']')
+            aid = uploads[0]['aid']
+            print(f"  ✅ Uploaded {filename} ({mime_type}) → AID: {aid} (from HTML)")
+            return aid.strip("'")
+
+    print(f"  ❌ Failed to extract AID from: {response_text[:300]}")
+    return None
+
+def send_email(to_email, subject, body, aid, token):
+    # Your existing SendMsgRequest, but with "attach" reference (no mp for file)
+    soap_url = f"{ZIMBRA_HOST}/service/soap"
     m = {
         "e": [
-            {"a": to_email, "t": "t"},
-            {"a": USERNAME, "t": "f", "p": "Me"}
+            {"a": to_email, "t": "t"},  # Recipient
+            {"a": USERNAME, "t": "f", "p": "Automated Sender"}  # Sender
         ],
         "su": {"_content": subject},
-        "mp": [
+        "mp": [  # Body only
             {
-                "ct": "multipart/mixed",
-                "mp": [
-                    {
-                        "ct": "text/plain; charset=utf-8",
-                        "content": {"_content": body_text}
-                    },
-                    {
-                        "ct": mime_type,
-                        "filename": filename,
-                        "disposition": "attachment",
-                        "encoding": "base64",
-                        "name": filename,
-                        "content": {"_content": file_content_b64},
-                        "s": os.path.getsize(attachment_path),
-                        "cd": "attachment"
-                    }
-                ]
+                "ct": "text/plain; charset=utf-8",
+                "content": {"_content": body}
             }
+        ],
+        "attach": [  # Reference the upload AID
+            {"aid": aid}
         ]
     }
 
@@ -110,8 +149,7 @@ def send_email(to_email, subject, body_text, attachment_path, auth_token):
         "Header": {
             "context": {
                 "_jsns": "urn:zimbra",
-                "authToken": {"_content": auth_token},
-                "userAgent": {"name": "python-script", "version": "1.0"}
+                "authToken": {"_content": token}
             }
         },
         "Body": {
@@ -122,34 +160,42 @@ def send_email(to_email, subject, body_text, attachment_path, auth_token):
         }
     }
 
-    resp = session.post(f"{ZIMBRA_HOST}/service/soap", json=payload)
-    try:
-        resp.raise_for_status()
-        print(f"  Sent to {to_email} — {filename}")
+    r = session.post(f"{ZIMBRA_HOST}/service/soap", json=payload)
+    if r.status_code == 200:
+        print(f"  ✅ Sent to {to_email} with attachment")
         return True
-    except requests.exceptions.HTTPError as e:
-        print(f"  FAILED {to_email}: {resp.status_code} {resp.text[:200]}")
+    else:
+        print(f"  ❌ Send failed for {to_email}: {r.status_code} - {r.text[:300]}")
         return False
 
 def main():
-    auth_token = TOKEN #zimbra_auth()
+    auth_token = zimbra_auth()
+    
     #return
     with open(CSV_FILE, newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))
 
     print(f"\nStarting batch: {len(rows)} emails\n")
-
+    success_count = 0
     for i, row in enumerate(rows, 1):
         email   = row['email'].strip()
-        file    = row['filename'].strip()
+        filepath= row['filename'].strip()
         subject = row.get('subject', 'Document joint').strip() or 'Document joint'
         body    = "Bonjour,\n\nVeuillez trouver ci-joint le document demandé.\n\nCordialement."
 
-        file=os.path.join('vault', file)
-        print(f"[{i}/{len(rows)}] → {email}")
-        send_email(email, subject, body, file, auth_token)
-        time.sleep(DELAY)
+        filepath=os.path.join('vault', filepath)
+        # Step 1: Upload
+        aid = upload_attachment(filepath, auth_token)
+        if not aid:
+            print(f"  Skipping {email} due to upload error")
+            continue
 
+        # Step 2: Send
+        if send_email(email, subject, body, aid, auth_token):
+            success_count += 1
+
+        time.sleep(DELAY)  # Rate limit
+    
     print("\nAll done!")
 
 if __name__ == "__main__":
