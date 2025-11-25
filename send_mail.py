@@ -8,8 +8,9 @@ import os
 import time
 import base64
 import mimetypes
+from pathlib import Path
 
-from vault.secrets import zimbra_url, zimbra_username, zimbra_token
+from vault.secrets import zimbra_url, zimbra_username, zimbra_token, corrections_path, mail_subject, mail_body
 
 # ====================== CONFIG ======================
 ZIMBRA_HOST = zimbra_url
@@ -59,6 +60,16 @@ def zimbra_auth():
     print(f"Authenticated as {USERNAME} (token set in cookie)")
     return token
 
+def student_pdf_file(stid):
+    padid=f"{stid:04d}"
+    folder = Path(corrections_path)
+    pdf_file = next(folder.glob(f"{padid}*.pdf"), None)
+
+    if pdf_file:
+        return pdf_file.as_posix()
+    else:
+        print(f"  ❌ PDF file not found for {stid}")
+        return None
 
 def upload_attachment(filepath, token):
     if not os.path.isfile(filepath):
@@ -179,12 +190,19 @@ def main():
     success_count = 0
     for i, row in enumerate(rows, 1):
         email   = row['email'].strip()
-        filepath= row['filename'].strip()
-        subject = row.get('subject', 'Document joint').strip() or 'Document joint'
-        body    = "Bonjour,\n\nVeuillez trouver ci-joint le document demandé.\n\nCordialement."
+        stid    = int(row['id'].strip())
+        subject = mail_subject
+        rq      = row['rmq'].strip()
+        body    = mail_body.format(rq)
 
-        filepath=os.path.join('vault', filepath)
+        filepath=student_pdf_file(stid)
+        if not filepath:
+            continue
+
+        print(f"[{i}/{len(rows)}] Processing {email} → {os.path.basename(filepath)}")
+
         # Step 1: Upload
+
         aid = upload_attachment(filepath, auth_token)
         if not aid:
             print(f"  Skipping {email} due to upload error")
