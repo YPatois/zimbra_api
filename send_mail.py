@@ -197,6 +197,7 @@ def main():
 
         filepath=student_pdf_file(stid)
         if not filepath:
+            print(f"  Skipping {email} due to file not found")
             continue
 
         print(f"[{i}/{len(rows)}] Processing {email} → {os.path.basename(filepath)}")
